@@ -1,0 +1,1503 @@
+import pygame
+import math
+import random
+import sys
+import wave
+import struct
+import io
+
+pygame.init()
+
+screen = pygame.display.set_mode((0, 0), pygame.FULLSCREEN)
+pygame.display.set_caption("Тайна старого леса: Пробуждение")
+
+w0, h0 = screen.get_size()
+if w0 < h0:
+    try:
+        screen = pygame.display.set_mode((h0, w0), pygame.FULLSCREEN)
+    except Exception:
+        pass
+
+GW, GH = 960, 540
+canvas = pygame.Surface((GW, GH))
+
+W, H = screen.get_size()
+scale = 1.0
+SW, SH = GW, GH
+OX, OY = 0, 0
+landscape_attempted = False
+
+WORLD_WIDTH = 5400
+
+
+def recompute_layout():
+    global screen, W, H, scale, SW, SH, OX, OY, landscape_attempted
+    w, h = screen.get_size()
+    if w < h and not landscape_attempted:
+        landscape_attempted = True
+        try:
+            screen = pygame.display.set_mode((h, w), pygame.FULLSCREEN)
+            w, h = screen.get_size()
+        except Exception:
+            pass
+    if w <= 0 or h <= 0:
+        return
+    W, H = w, h
+    scale = min(W / GW, H / GH)
+    SW = int(GW * scale)
+    SH = int(GH * scale)
+    OX = (W - SW) // 2
+    OY = (H - SH) // 2
+
+
+recompute_layout()
+clock = pygame.time.Clock()
+
+font = pygame.font.Font(None, 25)
+small = pygame.font.Font(None, 20)
+big = pygame.font.Font(None, 46)
+huge = pygame.font.Font(None, 62)
+
+WHITE = (245, 243, 225)
+BLACK = (28, 25, 22)
+GOLD = (246, 208, 118)
+CYAN = (135, 230, 250)
+PINK = (240, 130, 165)
+
+sound_enabled = False
+step_sound = None
+squeak_sound = None
+chime_sound = None
+portal_sound = None
+win_sound = None
+music_channel = None
+music_sound = None
+
+
+def make_sound(frequency, duration, volume=0.22, kind="sine", sweep=0.0):
+    rate = 22050
+    samples = int(rate * duration)
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        frames = bytearray()
+        phase = 0.0
+        for i in range(samples):
+            t = i / rate
+            fade = min(1.0, i / 250.0, (samples - i) / 400.0)
+            freq = frequency + sweep * t
+            phase += 2.0 * math.pi * freq / rate
+            if kind == "sine":
+                val = math.sin(phase)
+            elif kind == "chime":
+                val = math.sin(phase) * 0.65 + math.sin(phase * 2.01) * 0.25 + math.sin(phase * 3.02) * 0.1
+            elif kind == "noise":
+                val = math.sin(phase) * 0.4 + random.uniform(-0.6, 0.6)
+            else:
+                val = math.sin(phase)
+            val *= volume * fade
+            frames.extend(struct.pack("<h", int(max(-1.0, min(1.0, val)) * 32767)))
+        wav.writeframes(bytes(frames))
+    data.seek(0)
+    return pygame.mixer.Sound(data)
+
+
+def make_ambient_music():
+    rate = 16000
+    dur = 6.0
+    samples = int(rate * dur)
+    data = io.BytesIO()
+    with wave.open(data, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(rate)
+        frames = bytearray()
+        notes = [220.0, 277.18, 329.63, 440.0, 329.63, 277.18, 246.94, 329.63]
+        for i in range(samples):
+            t = i / rate
+            k = (t / dur) * len(notes)
+            idx = int(k) % len(notes)
+            nxt = (idx + 1) % len(notes)
+            frac = k - int(k)
+            f1 = notes[idx]
+            f2 = notes[nxt]
+            freq = f1 * (1.0 - frac * 0.15) + f2 * (frac * 0.15)
+            pad = math.sin(2 * math.pi * freq * t) * 0.16
+            pad += math.sin(2 * math.pi * (freq * 0.5) * t) * 0.12
+            pad += math.sin(2 * math.pi * (freq * 1.5) * t) * 0.05
+            env = 0.65 + 0.35 * math.sin(2 * math.pi * t / 3.0)
+            val = pad * env * 0.45
+            frames.extend(struct.pack("<h", int(max(-1.0, min(1.0, val)) * 32767)))
+        wav.writeframes(bytes(frames))
+    data.seek(0)
+    return pygame.mixer.Sound(data)
+
+
+try:
+    pygame.mixer.init(frequency=22050, size=-16, channels=1)
+    step_sound = make_sound(120, 0.07, 0.16, "sine")
+    squeak_sound = make_sound(880, 0.11, 0.20, "chime", -600)
+    chime_sound = make_sound(660, 0.35, 0.25, "chime", 220)
+    portal_sound = make_sound(220, 0.55, 0.26, "chime", 580)
+    win_sound = make_sound(523.25, 1.1, 0.28, "chime", 180)
+    music_sound = make_ambient_music()
+    try:
+        pygame.mixer.set_num_channels(16)
+        music_channel = pygame.mixer.Channel(0)
+        music_channel.play(music_sound, loops=-1)
+        music_channel.set_volume(0.35)
+    except Exception:
+        music_channel = None
+    sound_enabled = True
+except Exception:
+    sound_enabled = False
+
+
+def play_sfx(snd):
+    if sound_enabled and snd is not None:
+        try:
+            snd.play()
+        except Exception:
+            pass
+
+
+def make_glow(radius, color, alpha=110):
+    surf = pygame.Surface((radius * 2, radius * 2), pygame.SRCALPHA)
+    steps = 8
+    for i in range(steps, 0, -1):
+        r = int(radius * i / steps)
+        a = int(alpha * (1.0 - (i - 1) / steps) ** 1.8)
+        pygame.draw.circle(surf, (*color, a), (radius, radius), r)
+    return surf
+
+
+def make_tree_sprite(size, variant=0, theme="day"):
+    tw = int(220 * size)
+    th = int(360 * size)
+    surf = pygame.Surface((tw, th), pygame.SRCALPHA)
+    cx = tw // 2
+    base_y = th - 8
+
+    if theme == "mist":
+        palettes = [(35, 74, 78), (48, 92, 95), (28, 58, 68)]
+        trunk_col = (52, 48, 56)
+    elif theme == "cave":
+        palettes = [(36, 42, 72), (54, 58, 96), (26, 30, 56)]
+        trunk_col = (42, 38, 52)
+    elif theme == "heart":
+        palettes = [(42, 96, 68), (64, 128, 82), (32, 74, 62)]
+        trunk_col = (68, 52, 42)
+    else:
+        palettes = [(38, 84, 48), (52, 110, 58), (28, 68, 44)]
+        trunk_col = (72, 52, 36)
+
+    leaves = palettes[variant % 3]
+    light = tuple(min(255, c + 24) for c in leaves)
+    dark = tuple(max(0, c - 14) for c in leaves)
+
+    trunk_w = max(14, int(28 * size))
+    trunk_h = int(160 * size)
+    pygame.draw.rect(surf, dark, (cx - trunk_w // 2 - 3, base_y - trunk_h, trunk_w + 6, trunk_h + 4), border_radius=4)
+    pygame.draw.rect(surf, trunk_col, (cx - trunk_w // 2, base_y - trunk_h, trunk_w, trunk_h), border_radius=3)
+
+    for i in range(5):
+        ry = base_y - int((30 + i * 28) * size)
+        pygame.draw.line(surf, dark, (cx - trunk_w // 4, ry), (cx - trunk_w // 2 - int(8 * size), ry + int(12 * size)), 3)
+        pygame.draw.line(surf, dark, (cx + trunk_w // 4, ry + 6), (cx + trunk_w // 2 + int(10 * size), ry + int(18 * size)), 3)
+
+    clusters = [
+        (0, -55, 58, leaves),
+        (-34, -24, 44, dark),
+        (36, -20, 45, leaves),
+        (-22, -66, 42, leaves),
+        (26, -62, 40, light),
+        (0, -88, 44, leaves),
+        (-12, -104, 28, light),
+        (18, -38, 32, light),
+    ]
+    for dx, dy, rad, col in clusters:
+        r = int(rad * size)
+        px = cx + int(dx * size)
+        py = int(base_y + dy * size)
+        pygame.draw.circle(surf, col, (px, py), r)
+        if rad > 35:
+            pygame.draw.circle(surf, tuple(min(255, c + 16) for c in col), (px - r // 4, py - r // 4), max(8, r // 2))
+    return surf, (cx, base_y)
+
+
+def make_crystal_sprite(size, color=(70, 190, 235), dim=False):
+    w = int(70 * size)
+    h = int(120 * size)
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    cx = w // 2
+    top = int(12 * size)
+    bot = h - int(12 * size)
+    c_main = tuple(max(25, c // 3) for c in color) if dim else color
+    c_light = tuple(min(255, c + 80) for c in color) if not dim else tuple(max(30, c // 2) for c in color)
+    c_dark = tuple(max(10, c // 2) for c in color) if dim else tuple(max(20, c - 60) for c in color)
+    pts = [
+        (cx, top),
+        (cx + int(22 * size), int(top + 30 * size)),
+        (cx + int(16 * size), bot),
+        (cx - int(16 * size), bot),
+        (cx - int(22 * size), int(top + 30 * size))
+    ]
+    pygame.draw.polygon(surf, c_main, pts)
+    pygame.draw.polygon(surf, c_light, [
+        (cx, top),
+        (cx + int(4 * size), int(top + 40 * size)),
+        (cx - int(16 * size), bot),
+        (cx - int(22 * size), int(top + 30 * size))
+    ])
+    pygame.draw.polygon(surf, c_dark, [
+        (cx, top),
+        (cx + int(22 * size), int(top + 30 * size)),
+        (cx + int(16 * size), bot),
+        (cx + int(3 * size), int(top + 45 * size))
+    ])
+    pygame.draw.lines(surf, c_light, True, pts, 1)
+    return surf
+
+
+def make_cloud_sprite(w, h, alpha=150):
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    col = (255, 252, 240, alpha)
+    pygame.draw.ellipse(surf, col, (0, h // 3, w, int(h * 0.6)))
+    pygame.draw.ellipse(surf, col, (int(w * 0.18), 0, int(w * 0.45), int(h * 0.75)))
+    pygame.draw.ellipse(surf, col, (int(w * 0.42), int(h * 0.08), int(w * 0.45), int(h * 0.68)))
+    return surf
+
+
+def make_hill_layer(theme="day"):
+    w = 1920
+    h = 260
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    if theme == "night":
+        cols = [(34, 48, 72), (44, 62, 86), (54, 74, 98)]
+    elif theme == "mist":
+        cols = [(46, 68, 78), (58, 84, 92), (70, 98, 102)]
+    elif theme == "cave":
+        cols = [(32, 34, 62), (44, 46, 78), (56, 58, 92)]
+    else:
+        cols = [(72, 112, 96), (86, 126, 104), (98, 138, 110)]
+
+    for layer in range(3):
+        col = cols[layer]
+        base = int(130 + layer * 42)
+        pts = [(0, h)]
+        step = 96
+        for x in range(0, w + step, step):
+            phase = x / w * math.pi * 2 * (layer + 1)
+            y = base - int(math.sin(phase) * 38 + math.cos(phase * 2.3) * 18)
+            pts.append((x, y))
+        pts.append((w, h))
+        pygame.draw.polygon(surf, col, pts)
+    return surf
+
+
+def make_mountain_layer(theme="day"):
+    w = 1920
+    h = 300
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    if theme == "night":
+        c1, c2, snow = (32, 44, 68), (42, 56, 82), (120, 150, 180)
+    elif theme == "mist":
+        c1, c2, snow = (42, 62, 76), (54, 78, 90), (110, 142, 152)
+    elif theme == "cave":
+        c1, c2, snow = (26, 28, 52), (36, 38, 66), (85, 92, 130)
+    else:
+        c1, c2, snow = (70, 106, 112), (88, 124, 124), (190, 212, 205)
+
+    peaks = [
+        (160, 290, 120), (520, 250, 150), (880, 300, 110),
+        (1240, 240, 165), (1620, 285, 130), (1900, 260, 140)
+    ]
+    for px, py, pw in peaks:
+        pygame.draw.polygon(surf, c1, [(px - pw, h), (px, py), (px + pw, h)])
+        pygame.draw.polygon(surf, c2, [(px, py), (px + pw, h), (px + int(pw * 0.15), h)])
+        pygame.draw.polygon(surf, snow, [(px, py), (px - int(pw * 0.26), py + 52), (px, py + 36), (px + int(pw * 0.22), py + 54)])
+    return surf
+
+
+def make_grass_sprite(w, h, color):
+    surf = pygame.Surface((w, h), pygame.SRCALPHA)
+    for i in range(7):
+        x = random.randint(4, w - 4)
+        bh = random.randint(h // 2, h)
+        lean = random.randint(-5, 5)
+        pygame.draw.line(surf, color, (x, h), (x + lean, h - bh), 2)
+    return surf
+
+
+tree_templates = {}
+for theme in ["day", "mist", "cave", "heart"]:
+    tree_templates[theme] = []
+    for v in range(3):
+        for sz in [0.72, 0.95, 1.18]:
+            tree_templates[theme].append(make_tree_sprite(sz, v, theme))
+
+cloud_templates = [make_cloud_sprite(180, 66, 150), make_cloud_sprite(240, 78, 135), make_cloud_sprite(140, 52, 160)]
+hill_layers = {
+    "day": make_hill_layer("day"),
+    "mist": make_hill_layer("mist"),
+    "cave": make_hill_layer("cave"),
+    "night": make_hill_layer("night"),
+}
+mountain_layers = {
+    "day": make_mountain_layer("day"),
+    "mist": make_mountain_layer("mist"),
+    "cave": make_mountain_layer("cave"),
+    "night": make_mountain_layer("night"),
+}
+crystal_bright = make_crystal_sprite(1.0, (80, 205, 245), False)
+crystal_dim = make_crystal_sprite(1.0, (80, 205, 245), True)
+crystal_pink = make_crystal_sprite(0.9, (235, 115, 190), False)
+crystal_gold = make_crystal_sprite(1.2, (250, 205, 105), False)
+crystal_dim_gold = make_crystal_sprite(1.2, (250, 205, 105), True)
+
+glow_lantern = make_glow(110, (140, 225, 255), 105)
+glow_torch = make_glow(95, (255, 215, 135), 95)
+glow_portal = make_glow(130, (95, 210, 250), 115)
+glow_heart = make_glow(210, (255, 215, 120), 120)
+glow_dark = make_glow(150, (35, 20, 55), 140)
+glow_cyan = make_glow(105, (135, 230, 250), 110)
+glow_pink = make_glow(105, (235, 145, 240), 110)
+glow_gate = make_glow(135, (135, 230, 250), 105)
+glow_crystal = make_glow(95, (135, 230, 250), 105)
+
+fog_overlay = pygame.Surface((GW, GH), pygame.SRCALPHA)
+fog_overlay.fill((45, 76, 86, 42))
+
+mist_blob = pygame.Surface((360, 110), pygame.SRCALPHA)
+pygame.draw.ellipse(mist_blob, (165, 205, 210, 28), (0, 0, 360, 110))
+
+cave_dark = pygame.Surface((GW, GH), pygame.SRCALPHA)
+cave_dark.fill((10, 10, 28, 115))
+
+night_dark = pygame.Surface((GW, GH), pygame.SRCALPHA)
+night_dark.fill((12, 16, 38, 95))
+
+bridge_dark = pygame.Surface((320, 170), pygame.SRCALPHA)
+bridge_dark.fill((18, 24, 42, 195))
+
+grass_day = [make_grass_sprite(28, 22, (76, 132, 68)) for _ in range(4)]
+grass_mist = [make_grass_sprite(28, 24, (58, 108, 98)) for _ in range(4)]
+
+
+def make_ground_layer(theme):
+    h = 230
+    surf = pygame.Surface((WORLD_WIDTH, h), pygame.SRCALPHA)
+
+    if theme == "day":
+        pebble = (122, 100, 72)
+        flower_cols = [(245, 210, 115), (255, 255, 255), (240, 130, 165)]
+    elif theme == "mist":
+        pebble = (82, 88, 84)
+        flower_cols = [(140, 180, 190), (170, 200, 210)]
+    elif theme == "cave":
+        pebble = (58, 54, 86)
+        flower_cols = [(140, 160, 230), (180, 140, 220)]
+    elif theme == "heart":
+        pebble = (132, 108, 74)
+        flower_cols = [(245, 210, 115), (255, 255, 255), (240, 130, 165)]
+    else:
+        pebble = (68, 72, 92)
+        flower_cols = [(140, 180, 220)]
+
+    rng = random.Random(19)
+    for _ in range(260):
+        wpx = rng.randint(0, WORLD_WIDTH - 8)
+        py = rng.randint(385, 515) - 305
+        pygame.draw.ellipse(surf, pebble, (wpx, py, 8, 4))
+
+    rng = random.Random(55)
+    grass_set = grass_mist if theme in ("mist", "cave", "night") else grass_day
+    for _ in range(220):
+        wpx = rng.randint(0, WORLD_WIDTH - 30)
+        py = rng.randint(310, 365) - 305
+        g = grass_set[wpx % len(grass_set)]
+        surf.blit(g, (wpx, py))
+
+    rng = random.Random(91)
+    for _ in range(80):
+        wpx = rng.randint(0, WORLD_WIDTH - 10)
+        py = rng.randint(400, 500) - 305
+        col = flower_cols[rng.randint(0, len(flower_cols) - 1)]
+        pygame.draw.circle(surf, col, (wpx, py), 4)
+        pygame.draw.circle(surf, (255, 255, 255), (wpx - 3, py), 2)
+        pygame.draw.circle(surf, (255, 255, 255), (wpx + 3, py), 2)
+
+    return surf
+
+
+ground_layers = {t: make_ground_layer(t) for t in ["day", "mist", "cave", "night", "heart"]}
+
+
+def make_stars(theme):
+    surf = pygame.Surface((GW, GH), pygame.SRCALPHA)
+    rng = random.Random(77)
+    for i in range(70):
+        sx = rng.randint(0, GW)
+        sy = rng.randint(15, 250)
+        tw = rng.randint(1, 2)
+        col = (210, 225, 250) if theme == "night" else (145, 205, 245)
+        pygame.draw.circle(surf, col, (sx, sy), tw)
+    return surf
+
+
+stars_cache = {"night": make_stars("night"), "cave": make_stars("cave")}
+
+
+def make_vignette():
+    surf = pygame.Surface((GW, GH), pygame.SRCALPHA)
+    edge = 100
+    for i in range(edge):
+        alpha = int(130 * (1 - i / edge) ** 2.2)
+        if alpha > 0:
+            pygame.draw.rect(surf, (0, 0, 0, alpha), (i, i, GW - i * 2, GH - i * 2), 1)
+    return surf
+
+
+vignette = make_vignette()
+
+text_cache = {}
+panel_cache = {}
+button_cache = {}
+word_size_cache = {}
+
+
+def render_text_cached(text, color, f):
+    key = (text, color, id(f))
+    surf = text_cache.get(key)
+    if surf is None:
+        surf = f.render(text, True, color)
+        if len(text_cache) > 800:
+            text_cache.clear()
+        text_cache[key] = surf
+    return surf
+
+
+def word_width(word, f):
+    key = (word, id(f))
+    w = word_size_cache.get(key)
+    if w is None:
+        w = f.size(word)[0]
+        if len(word_size_cache) > 1500:
+            word_size_cache.clear()
+        word_size_cache[key] = w
+    return w
+
+
+buttons = {
+    "up": pygame.Rect(105, 362, 66, 54),
+    "down": pygame.Rect(105, 458, 66, 54),
+    "left": pygame.Rect(30, 410, 66, 54),
+    "right": pygame.Rect(180, 410, 66, 54),
+    "action": pygame.Rect(824, 415, 100, 92)
+}
+
+state = {
+    "player_x": 130.0,
+    "player_y": 435.0,
+    "facing": 1,
+    "companion": False,
+    "companion_x": 65.0,
+    "companion_y": 435.0,
+    "camera_x": 0.0,
+    "animation": 0,
+    "chapter": 1,
+    "zone": 1,
+    "loc_name": "Окрестности деревни",
+    "theme": "day",
+    "dialogue_active": True,
+    "dialogue_index": 0,
+    "dialogue_lines": [],
+    "on_dialogue_end": None,
+    "portal_open": False,
+    "portal_entered": False,
+    "ruins_intro_shown": False,
+    "lantern_1": False,
+    "lantern_2": False,
+    "mist_cleared": False,
+    "keeper_met": False,
+    "runes": [False, False, False],
+    "cavern_done": False,
+    "heart_intro_shown": False,
+    "heart_ready_dialogue": False,
+    "heart_healed": False,
+    "game_finished": False,
+    "step_timer": 0.0,
+    "touches": {},
+    "action_tap": False,
+    "particles": [],
+    "fade_alpha": 0,
+    "flash_alpha": 0,
+    "toast_text": "",
+    "toast_timer": 0,
+    "chapter_banner": "Глава 1: Зов леса",
+    "chapter_banner_timer": 240,
+    "interact_target": None,
+}
+
+
+def get_sky_colors(theme):
+    if theme == "day":
+        return ((92, 152, 188), (210, 205, 165))
+    elif theme == "mist":
+        return ((42, 68, 88), (98, 126, 118))
+    elif theme == "cave":
+        return ((16, 18, 42), (44, 38, 74))
+    elif theme == "heart":
+        return ((70, 132, 175), (248, 212, 145))
+    else:
+        return ((22, 32, 58), (64, 78, 105))
+
+
+def make_sky_gradient(theme):
+    surf = pygame.Surface((GW, GH))
+    top, bottom = get_sky_colors(theme)
+    for y in range(0, GH, 2):
+        k = y / GH
+        col = tuple(int(top[i] * (1 - k) + bottom[i] * k) for i in range(3))
+        pygame.draw.rect(surf, col, (0, y, GW, 2))
+    return surf
+
+
+sky_cache = {t: make_sky_gradient(t) for t in ["day", "mist", "cave", "night", "heart"]}
+
+
+def wx(x):
+    return int(x - state["camera_x"])
+
+
+def screen_to_game(pos):
+    if pos is None or scale <= 0:
+        return None
+    gx = int((pos[0] - OX) / scale)
+    gy = int((pos[1] - OY) / scale)
+    if not (0 <= gx < GW and 0 <= gy < GH):
+        return None
+    return gx, gy
+
+
+def pressed(name):
+    for pos in state["touches"].values():
+        if pos is not None and buttons[name].collidepoint(pos):
+            return True
+    return False
+
+
+def draw_text(value, x, y, color=WHITE, f=font, center=False):
+    image = render_text_cached(value, color, f)
+    rect = image.get_rect()
+    if center:
+        rect.center = (x, y)
+    else:
+        rect.topleft = (x, y)
+    canvas.blit(image, rect)
+
+
+def draw_panel(rect, bg=(20, 30, 28, 232), border=(195, 182, 135), radius=12):
+    key = (rect.width, rect.height, bg, border, radius)
+    surf = panel_cache.get(key)
+    if surf is None:
+        surf = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
+        surf.fill(bg)
+        pygame.draw.rect(surf, border, (0, 0, rect.width, rect.height), 2, border_radius=radius)
+        if len(panel_cache) > 120:
+            panel_cache.clear()
+        panel_cache[key] = surf
+    canvas.blit(surf, rect.topleft)
+
+
+def draw_button(rect, color):
+    key = (rect.width, rect.height, color)
+    surf = button_cache.get(key)
+    if surf is None:
+        surf = pygame.Surface((rect.width, rect.height), pygame.SRCALPHA)
+        pygame.draw.rect(surf, (22, 36, 28), (0, 0, rect.width, rect.height), border_radius=15)
+        pygame.draw.rect(surf, color, (3, 3, rect.width - 6, rect.height - 6), border_radius=14)
+        pygame.draw.rect(surf, (225, 225, 200), (3, 3, rect.width - 6, rect.height - 6), 2, border_radius=14)
+        if len(button_cache) > 80:
+            button_cache.clear()
+        button_cache[key] = surf
+    canvas.blit(surf, rect.topleft)
+
+
+def add_particles(x, y, amount, color, speed=1.6, life=55):
+    if len(state["particles"]) > 200:
+        return
+    for _ in range(amount):
+        state["particles"].append([
+            float(x),
+            float(y),
+            random.uniform(-speed, speed),
+            random.uniform(-speed * 1.3, speed * 0.3),
+            random.randint(25, life),
+            color,
+            random.uniform(1.5, 3.2)
+        ])
+
+
+def update_particles():
+    new_particles = []
+    for p in state["particles"]:
+        p[0] += p[2]
+        p[1] += p[3]
+        p[4] -= 1
+        if p[4] > 0:
+            new_particles.append(p)
+            pygame.draw.circle(canvas, p[5], (int(p[0]), int(p[1])), max(1, int(p[6])))
+    state["particles"] = new_particles
+
+
+def show_toast(text, frames=160):
+    state["toast_text"] = text
+    state["toast_timer"] = frames
+
+
+def start_dialogue(lines, callback=None):
+    state["dialogue_lines"] = lines
+    state["dialogue_index"] = 0
+    state["on_dialogue_end"] = callback
+    state["dialogue_active"] = True
+    play_sfx(squeak_sound)
+
+
+def advance_dialogue():
+    state["dialogue_index"] += 1
+    play_sfx(squeak_sound)
+    if state["dialogue_index"] >= len(state["dialogue_lines"]):
+        state["dialogue_active"] = False
+        cb = state["on_dialogue_end"]
+        state["on_dialogue_end"] = None
+        if cb is not None:
+            cb()
+
+
+def get_zone_info():
+    px = state["player_x"]
+    if px < 920:
+        return (1, "Окрестности деревни", "day")
+    elif px < 1900:
+        return (2, "Древние руины", "day")
+    elif px < 2950:
+        return (3, "Туманная лощина", "mist")
+    elif px < 3720:
+        return (4, "Святилище леса", "mist")
+    elif px < 4620:
+        return (5, "Хрустальный каньон", "cave")
+    else:
+        return (6, "Сердце леса", "heart" if state["heart_healed"] else "night")
+
+
+def draw_sky_and_parallax(theme):
+    canvas.blit(sky_cache.get(theme, sky_cache["day"]), (0, 0))
+
+    if theme in ("day", "heart"):
+        sun_x = 760
+        sun_y = 92
+        pygame.draw.circle(canvas, (255, 226, 150), (sun_x, sun_y), 58)
+        pygame.draw.circle(canvas, (255, 242, 200), (sun_x, sun_y), 40)
+        for i in range(3):
+            cx = int((i * 290 - state["camera_x"] * 0.06) % (GW + 300)) - 150
+            canvas.blit(cloud_templates[i % 3], (cx, 55 + i * 34))
+    elif theme in ("night", "cave"):
+        stars = stars_cache.get(theme)
+        if stars:
+            canvas.blit(stars, (0, 0))
+        for i in range(6):
+            sx = (i * 173 + 50) % GW
+            sy = 30 + (i * 37) % 200
+            tw = 1 + (state["animation"] // 10 + i) % 2
+            pygame.draw.circle(canvas, (230, 240, 255), (sx, sy), tw)
+        moon_x = 780
+        moon_y = 90
+        pygame.draw.circle(canvas, (210, 225, 240), (moon_x, moon_y), 36)
+        pygame.draw.circle(canvas, (175, 195, 220), (moon_x - 10, moon_y - 8), 8)
+        pygame.draw.circle(canvas, (175, 195, 220), (moon_x + 12, moon_y + 10), 6)
+
+    m_key = "night" if theme == "heart" and not state["heart_healed"] else theme
+    if m_key == "heart":
+        m_key = "day"
+
+    m_surf = mountain_layers.get(m_key, mountain_layers["day"])
+    m_off = int(state["camera_x"] * 0.14) % m_surf.get_width()
+    for rep in range(2):
+        canvas.blit(m_surf, (-m_off + rep * m_surf.get_width(), 185))
+
+    h_surf = hill_layers.get(m_key, hill_layers["day"])
+    h_off = int(state["camera_x"] * 0.30) % h_surf.get_width()
+    for rep in range(2):
+        canvas.blit(h_surf, (-h_off + rep * h_surf.get_width(), 255))
+
+
+def draw_ground(theme):
+    if theme == "day":
+        g_top, g_bot, path_col = (64, 114, 58), (46, 88, 48), (152, 124, 86)
+    elif theme == "mist":
+        g_top, g_bot, path_col = (48, 86, 82), (34, 64, 66), (104, 106, 98)
+    elif theme == "cave":
+        g_top, g_bot, path_col = (38, 36, 64), (24, 22, 44), (76, 70, 102)
+    elif theme == "heart":
+        g_top, g_bot, path_col = (72, 132, 68), (50, 98, 58), (164, 136, 92)
+    else:
+        g_top, g_bot, path_col = (42, 56, 78), (28, 38, 56), (88, 92, 112)
+
+    for y in range(305, GH, 8):
+        k = (y - 305) / (GH - 305)
+        col = tuple(int(g_top[i] * (1 - k) + g_bot[i] * k) for i in range(3))
+        pygame.draw.rect(canvas, col, (0, y, GW, 8))
+
+    pygame.draw.polygon(canvas, path_col, [(0, 388), (GW, 362), (GW, 505), (0, 525)])
+
+    layer = ground_layers.get(theme, ground_layers["day"])
+    cam_x = int(state["camera_x"])
+    if cam_x < 0:
+        cam_x = 0
+    if cam_x > WORLD_WIDTH - GW:
+        cam_x = WORLD_WIDTH - GW
+    canvas.blit(layer, (0, 305), (cam_x, 0, GW, 230))
+
+
+def draw_back_trees(theme):
+    if theme == "heart":
+        tkey = "heart" if state["heart_healed"] else "mist"
+    elif theme == "night":
+        tkey = "night" if "night" in tree_templates else "mist"
+    else:
+        tkey = theme
+    if tkey not in tree_templates:
+        tkey = "mist"
+    templates = tree_templates[tkey]
+
+    for i in range(38):
+        world_x = i * 145 + 30
+        sx = wx(world_x)
+        if sx < -160 or sx > GW + 160:
+            continue
+        idx = (i * 5 + int(world_x // 145)) % len(templates)
+        spr, (ax, ay) = templates[idx]
+        y_pos = 332 + (i % 3) * 8
+        canvas.blit(spr, (sx - ax, y_pos - ay))
+
+
+def draw_house(x_world):
+    x = wx(x_world)
+    if x < -240 or x > GW + 120:
+        return
+    pygame.draw.rect(canvas, (146, 95, 58), (x, 280, 170, 145), border_radius=3)
+    pygame.draw.rect(canvas, (116, 74, 46), (x + 140, 285, 30, 140))
+    pygame.draw.polygon(canvas, (78, 44, 34), [(x - 22, 288), (x + 85, 198), (x + 192, 288)])
+    pygame.draw.polygon(canvas, (98, 56, 42), [(x - 22, 288), (x + 85, 198), (x + 85, 208), (x - 6, 288)])
+    pygame.draw.rect(canvas, (68, 44, 30), (x + 62, 330, 48, 95), border_radius=3)
+    pygame.draw.circle(canvas, GOLD, (x + 100, 378), 5)
+    pygame.draw.rect(canvas, (235, 190, 115), (x + 18, 308, 34, 36), border_radius=2)
+    pygame.draw.line(canvas, (80, 50, 35), (x + 35, 308), (x + 35, 344), 2)
+    pygame.draw.line(canvas, (80, 50, 35), (x + 18, 326), (x + 52, 326), 2)
+    pygame.draw.rect(canvas, (105, 105, 110), (x + 110, 210, 18, 45), border_radius=2)
+
+
+def draw_ruins(x_world):
+    x = wx(x_world)
+    if x < -340 or x > GW + 120:
+        return
+    stone = (112, 122, 104)
+    light = (154, 158, 130)
+    dark = (74, 88, 76)
+    for px in [0, 95, 190]:
+        pygame.draw.rect(canvas, stone, (x + px, 235, 30, 185))
+        pygame.draw.rect(canvas, light, (x + px - 9, 228, 48, 16))
+        pygame.draw.rect(canvas, dark, (x + px + 6, 262, 6, 125))
+        pygame.draw.line(canvas, dark, (x + px, 315), (x + px + 30, 315), 2)
+    pygame.draw.rect(canvas, stone, (x - 14, 215, 248, 26))
+    pygame.draw.polygon(canvas, (92, 102, 88), [(x - 38, 422), (x + 12, 378), (x + 72, 422)])
+    pygame.draw.polygon(canvas, (118, 128, 110), [(x + 140, 422), (x + 185, 390), (x + 230, 422)])
+
+
+def draw_lantern_stone(x_world, active, key_name):
+    x = wx(x_world)
+    if x < -120 or x > GW + 120:
+        return
+    if active:
+        canvas.blit(glow_lantern, (x - 110, 420 - 110))
+    base_col = (96, 112, 108) if not active else (130, 168, 165)
+    pygame.draw.rect(canvas, (62, 74, 76), (x - 18, 422, 46, 60), border_radius=4)
+    pygame.draw.rect(canvas, base_col, (x - 14, 425, 38, 54), border_radius=3)
+    orb_col = (85, 105, 110) if not active else (165, 242, 255)
+    pygame.draw.circle(canvas, orb_col, (x + 5, 392), 15)
+    if active:
+        pygame.draw.circle(canvas, WHITE, (x + 1, 388), 6)
+        for i in range(4):
+            ang = state["animation"] * 0.05 + i * math.pi / 2
+            ox = x + 5 + int(math.cos(ang) * 22)
+            oy = 392 + int(math.sin(ang) * 22)
+            pygame.draw.circle(canvas, CYAN, (ox, oy), 2)
+    else:
+        pygame.draw.circle(canvas, (50, 62, 68), (x + 5, 392), 7)
+
+
+def draw_sanctuary(x_world):
+    x = wx(x_world)
+    if x < -420 or x > GW + 160:
+        return
+    pygame.draw.rect(canvas, (86, 108, 106), (x - 54, 340, 410, 95), border_radius=4)
+    pygame.draw.rect(canvas, (66, 90, 90), (x, 185, 290, 170))
+    pygame.draw.polygon(canvas, (52, 74, 78), [(x - 20, 185), (x + 145, 110), (x + 310, 185)])
+    arch_col = (28, 46, 54)
+    pygame.draw.rect(canvas, arch_col, (x + 80, 232, 130, 120))
+    pygame.draw.circle(canvas, arch_col, (x + 145, 232), 65)
+    pygame.draw.circle(canvas, (120, 175, 165), (x + 145, 232), 14, 3)
+    for px in [x - 26, x + 286]:
+        pygame.draw.rect(canvas, (132, 148, 132), (px, 198, 26, 235))
+        pygame.draw.rect(canvas, (160, 176, 158), (px - 6, 192, 38, 12))
+
+
+def draw_broken_bridge(x_world):
+    x = wx(x_world)
+    if x < -300 or x > GW + 200:
+        return
+    vine_col = (58, 108, 86)
+    for i in range(4):
+        px = x + i * 58
+        pygame.draw.rect(canvas, (72, 64, 68), (px, 385, 38, 110), border_radius=4)
+        pygame.draw.rect(canvas, (92, 82, 84), (px, 380, 38, 14), border_radius=3)
+    if not state["mist_cleared"]:
+        for i in range(8):
+            vx = x - 20 + i * 34
+            pygame.draw.line(canvas, vine_col, (vx, 350), (vx + 12, 480), 6)
+            pygame.draw.circle(canvas, (72, 130, 98), (vx, 370 + (i % 2) * 30), 12)
+        canvas.blit(bridge_dark, (x - 20, 330))
+
+
+def draw_heart_tree(x_world):
+    x = wx(x_world)
+    if x < -450 or x > GW + 260:
+        return
+    healed = state["heart_healed"]
+    trunk = (108, 84, 68) if healed else (62, 56, 74)
+    pygame.draw.polygon(canvas, trunk, [
+        (x - 95, 490), (x - 52, 260), (x + 52, 260), (x + 95, 490)
+    ])
+    for sx, sy in [(-60, 360), (52, 350), (-45, 420), (48, 410)]:
+        pygame.draw.line(canvas, (48, 42, 58) if not healed else (82, 64, 52), (x, 400), (x + sx, sy), 5)
+
+    canopy_cols = [(56, 136, 82), (84, 172, 96)] if healed else [(48, 52, 86), (66, 68, 108)]
+    canopy = [
+        (-160, 185, 95), (160, 185, 95), (0, 145, 125),
+        (-105, 115, 82), (105, 115, 82), (0, 215, 105),
+        (-210, 245, 75), (210, 245, 75)
+    ]
+    for dx, dy, rad in canopy:
+        pygame.draw.circle(canvas, canopy_cols[0], (x + dx, dy), rad)
+        pygame.draw.circle(canvas, canopy_cols[1], (x + dx - 20, dy - 20), int(rad * 0.65))
+    if healed:
+        canvas.blit(glow_heart, (x - 210, 250 - 210))
+        for i in range(5):
+            ang = state["animation"] * 0.025 + i * 1.25
+            px = x + int(math.cos(ang) * 150)
+            py = 230 + int(math.sin(ang) * 85)
+            pygame.draw.circle(canvas, (255, 235, 165), (px, py), 5)
+
+
+def draw_portal(x_world):
+    x = wx(x_world)
+    if x < -160 or x > GW + 160:
+        return
+    pulse = int(math.sin(state["animation"] * 0.08) * 6)
+    canvas.blit(glow_portal, (x - 130, 360 - 130))
+    pygame.draw.ellipse(canvas, (26, 52, 78), (x - 52, 240, 104, 165))
+    pygame.draw.ellipse(canvas, (88, 205, 242), (x - 52 - pulse, 240 - pulse, 104 + pulse * 2, 165 + pulse * 2), 6)
+    pygame.draw.ellipse(canvas, (175, 240, 255), (x - 32, 258, 64, 128), 2)
+    for i in range(9):
+        ang = state["animation"] * 0.04 + i * math.pi * 2 / 9
+        px = x + int(math.cos(ang) * 44)
+        py = 322 + int(math.sin(ang) * 68)
+        pygame.draw.circle(canvas, (195, 248, 255), (px, py), 3)
+
+
+def draw_mouse(x, y, moving, body_col, direction=1, scarf=True, frame=0, is_companion=False):
+    bob = math.sin(frame * 0.25) * 3.2 if moving else math.sin(frame * 0.04) * 1.5
+    x = int(x)
+    y = int(y + bob)
+
+    pygame.draw.ellipse(canvas, (28, 42, 32), (x - 32, y + 22, 64, 13))
+
+    tail_pts = []
+    for i in range(9):
+        tx = x - direction * (22 + i * 4)
+        ty = y + 8 + math.sin(frame * 0.1 + i * 0.65) * 8
+        tail_pts.append((int(tx), int(ty)))
+    pygame.draw.lines(canvas, (205, 158, 148), False, tail_pts, 4)
+    pygame.draw.lines(canvas, (232, 185, 175), False, tail_pts, 2)
+
+    step = math.sin(frame * 0.36) * 5.5 if moving else 0
+    foot_col = (92, 72, 68)
+    pygame.draw.ellipse(canvas, foot_col, (x - 18, int(y + 12 + step), 19, 13))
+    pygame.draw.ellipse(canvas, foot_col, (x + 2, int(y + 12 - step), 19, 13))
+
+    dark_body = tuple(max(0, c - 28) for c in body_col)
+    light_body = tuple(min(255, c + 26) for c in body_col)
+    pygame.draw.ellipse(canvas, dark_body, (x - 26, y - 14, 52, 40))
+    pygame.draw.ellipse(canvas, body_col, (x - 24, y - 16, 48, 36))
+    pygame.draw.ellipse(canvas, light_body, (x - 12, y - 10, 24, 18))
+
+    pygame.draw.circle(canvas, dark_body, (x - 15, y - 31), 15)
+    pygame.draw.circle(canvas, dark_body, (x + 15, y - 31), 15)
+    pygame.draw.circle(canvas, body_col, (x - 15, y - 31), 13)
+    pygame.draw.circle(canvas, body_col, (x + 15, y - 31), 13)
+    pygame.draw.circle(canvas, (235, 170, 176), (x - 15, y - 30), 8)
+    pygame.draw.circle(canvas, (235, 170, 176), (x + 15, y - 30), 8)
+
+    pygame.draw.circle(canvas, body_col, (x, y - 17), 26)
+    pygame.draw.circle(canvas, light_body, (x + direction * 6, y - 13), 16)
+
+    pygame.draw.circle(canvas, (225, 115, 140), (x + direction * 23, y - 12), 4)
+
+    for w in range(3):
+        wy = y - 14 + w * 4
+        pygame.draw.line(canvas, (235, 230, 220), (x + direction * 18, wy), (x + direction * (32 + w * 2), wy - 3 + w * 2), 1)
+
+    if scarf:
+        sc1 = (165, 46, 48) if not is_companion else (46, 112, 156)
+        sc2 = (205, 68, 58) if not is_companion else (68, 142, 192)
+        pygame.draw.polygon(canvas, sc1, [(x - 20, y - 2), (x + 19, y - 2), (x + 15, y + 8), (x - 16, y + 8)])
+        wave = math.sin(frame * 0.12) * 4
+        pygame.draw.polygon(canvas, sc2, [
+            (x + 9, y + 4), (x + 29, y + 15 + wave), (x + 21, y + 21 + wave), (x + 7, y + 9)
+        ])
+
+    eye_x = x + direction * 10
+    blink = (frame % 170) in (0, 1, 2)
+    if blink:
+        pygame.draw.line(canvas, BLACK, (eye_x - 4, y - 21), (eye_x + 3, y - 21), 2)
+    else:
+        pygame.draw.circle(canvas, BLACK, (eye_x, y - 21), 4)
+        pygame.draw.circle(canvas, WHITE, (eye_x - 1, y - 22), 1)
+
+
+def draw_foreground(theme):
+    if theme in ("day", "heart"):
+        col = (22, 48, 28)
+    elif theme == "mist":
+        col = (18, 36, 38)
+    elif theme == "cave":
+        col = (14, 14, 32)
+    else:
+        col = (16, 22, 38)
+    offset = int(state["camera_x"] * 1.25) % 240
+    for i in range(6):
+        bx = i * 240 - offset
+        pts = [
+            (bx, GH), (bx + 30, GH - 48), (bx + 68, GH - 22),
+            (bx + 105, GH - 56), (bx + 150, GH - 18), (bx + 195, GH - 44), (bx + 240, GH)
+        ]
+        pygame.draw.polygon(canvas, col, pts)
+
+
+def draw_lighting(theme):
+    if theme == "mist":
+        canvas.blit(fog_overlay, (0, 0))
+        for i in range(4):
+            fx = int((i * 320 - state["camera_x"] * 0.45) % (GW + 400)) - 200
+            fy = 340 + (i % 2) * 45
+            canvas.blit(mist_blob, (fx, fy))
+    elif theme == "cave":
+        canvas.blit(cave_dark, (0, 0))
+    elif theme == "night" and not state["heart_healed"]:
+        canvas.blit(night_dark, (0, 0))
+
+
+def draw_dialogue():
+    if not state["dialogue_active"]:
+        return
+    lines = state["dialogue_lines"]
+    idx = state["dialogue_index"]
+    if idx >= len(lines):
+        return
+    speaker, message = lines[idx]
+    rect = pygame.Rect(40, 24, 880, 138)
+    draw_panel(rect, (18, 28, 26, 238), (195, 184, 138), 14)
+    draw_text(speaker, 68, 42, GOLD, font)
+    words = message.split()
+    line = ""
+    y = 78
+    max_w = 810
+    for word in words:
+        test = line + " " + word if line else word
+        if line and word_width(test, font) > max_w:
+            draw_text(line, 68, y)
+            y += 26
+            line = word
+        else:
+            line = test
+    if line:
+        draw_text(line, 68, y)
+    draw_text("A — продолжить", 770, 138, GOLD, small, True)
+
+
+def draw_controls():
+    symbols = {
+        "up": "↑",
+        "down": "↓",
+        "left": "←",
+        "right": "→",
+        "action": "A"
+    }
+    for name, rect in buttons.items():
+        active = pressed(name)
+        color = (92, 122, 94) if not active else (172, 188, 112)
+        if name == "action" and state["interact_target"] is not None and not state["dialogue_active"]:
+            pulse = int((math.sin(state["animation"] * 0.14) + 1) * 4)
+            color = (150 + pulse * 15, 195, 115)
+        draw_button(rect, color)
+        draw_text(symbols[name], rect.centerx, rect.centery, WHITE, big, True)
+
+
+def draw_hud():
+    draw_panel(pygame.Rect(24, 16, 250, 38), (18, 28, 26, 195), (140, 145, 125), 10)
+    draw_text(state["loc_name"], 36, 26, WHITE, small)
+
+    if state["keeper_met"] and not state["game_finished"]:
+        done = sum(1 for r in state["runes"] if r)
+        if state["zone"] >= 4:
+            draw_panel(pygame.Rect(GW - 210, 16, 186, 38), (18, 28, 26, 205), (135, 185, 205), 10)
+            col = CYAN if done == 3 else GOLD
+            draw_text(f"Кристаллы: {done}/3", GW - 195, 26, col, small)
+        else:
+            draw_panel(pygame.Rect(GW - 210, 16, 186, 38), (18, 28, 26, 205), (135, 185, 205), 10)
+            l_done = int(state["lantern_1"]) + int(state["lantern_2"])
+            draw_text(f"Каменные огни: {l_done}/2", GW - 200, 26, CYAN, small)
+
+    if state["toast_timer"] > 0:
+        state["toast_timer"] -= 1
+        tw = word_width(state["toast_text"], small) + 36
+        draw_panel(pygame.Rect(GW // 2 - tw // 2, 62, tw, 34), (16, 24, 28, 220), GOLD, 10)
+        draw_text(state["toast_text"], GW // 2, 79, GOLD, small, True)
+
+    if state["chapter_banner_timer"] > 0:
+        state["chapter_banner_timer"] -= 1
+        alpha = min(255, state["chapter_banner_timer"] * 3)
+        surf = big.render(state["chapter_banner"], True, GOLD)
+        surf.set_alpha(alpha)
+        canvas.blit(surf, (GW // 2 - surf.get_width() // 2, 175))
+
+    if state["interact_target"] is not None and not state["dialogue_active"]:
+        tx, ty, label = state["interact_target"]
+        tx_s = wx(tx)
+        by = ty - 105 + int(math.sin(state["animation"] * 0.12) * 5)
+        pygame.draw.circle(canvas, (24, 36, 32), (tx_s, by), 20)
+        pygame.draw.circle(canvas, GOLD, (tx_s, by), 20, 2)
+        draw_text("A", tx_s, by, GOLD, font, True)
+        if label:
+            w_lbl = word_width(label, small) + 20
+            draw_panel(pygame.Rect(tx_s - w_lbl // 2, by - 48, w_lbl, 26), (18, 28, 26, 215), (150, 160, 140), 8)
+            draw_text(label, tx_s, by - 35, WHITE, small, True)
+
+
+def trigger_lantern(idx):
+    if idx == 1 and not state["lantern_1"]:
+        state["lantern_1"] = True
+        play_sfx(chime_sound)
+        add_particles(wx(2280), 390, 26, CYAN, 1.8, 60)
+        show_toast("Древний камень пробуждён (1/2)")
+        if state["lantern_2"] and not state["mist_cleared"]:
+            clear_mist()
+    elif idx == 2 and not state["lantern_2"]:
+        state["lantern_2"] = True
+        play_sfx(chime_sound)
+        add_particles(wx(2640), 390, 26, CYAN, 1.8, 60)
+        show_toast("Древний камень пробуждён (2/2)")
+        if state["lantern_1"] and not state["mist_cleared"]:
+            clear_mist()
+
+
+def clear_mist():
+    state["mist_cleared"] = True
+    play_sfx(portal_sound)
+    start_dialogue([
+        ("Спутник", "Туман рассеялся! Впереди видно древнее святилище."),
+        ("Мышонок", "Скорее туда! Хранитель ждёт нас.")
+    ])
+
+
+def trigger_rune(idx):
+    if idx < 0 or idx >= 3 or state["runes"][idx]:
+        return
+    state["runes"][idx] = True
+    play_sfx(chime_sound)
+    rune_x = [3950, 4220, 4480][idx]
+    add_particles(wx(rune_x), 390, 32, (235, 155, 240) if idx == 1 else CYAN, 2.0, 65)
+    done = sum(1 for r in state["runes"] if r)
+    show_toast(f"Кристалл руны зажжён ({done}/3)")
+    if done == 3 and not state["cavern_done"]:
+        state["cavern_done"] = True
+        play_sfx(portal_sound)
+        start_dialogue([
+            ("Спутник", "Все три кристалла сияют! Каменные врата открылись!"),
+            ("Мышонок", "Слышишь? Это зов Сердца леса...")
+        ])
+
+
+def trigger_heart():
+    if state["heart_healed"]:
+        return
+    state["heart_healed"] = True
+    state["flash_alpha"] = 220
+    play_sfx(win_sound)
+    add_particles(wx(4960), 330, 80, (255, 230, 150), 2.8, 90)
+    state["chapter_banner"] = "Глава 2: Сердце леса"
+    state["chapter_banner_timer"] = 220
+    start_dialogue([
+        ("Хранитель", "Свершилось! Древо Жизни снова полно света и сил."),
+        ("Спутник", "Мы сделали это! Лес снова оживает!"),
+        ("Мышонок", "Пусть этот свет никогда больше не угаснет."),
+        ("Рассказчик", "Тайна старого леса раскрыта. Но впереди ждут новые земли...")
+    ], on_finish_victory)
+
+
+def on_finish_victory():
+    state["game_finished"] = True
+
+
+def start_initial_dialogue():
+    start_dialogue([
+        ("Рассказчик", "После пробуждения кристалла лес наполнился странным светом."),
+        ("Спутник", "Ты видел это? Кажется, мы что-то запустили!"),
+        ("Мышонок", "Нужно узнать, что скрывается за древними руинами.")
+    ])
+
+
+start_initial_dialogue()
+running = True
+
+while running:
+    recompute_layout()
+    dt = clock.tick(60) / 1000.0
+    state["animation"] += 1
+    state["action_tap"] = False
+
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+        elif event.type == pygame.VIDEORESIZE:
+            landscape_attempted = False
+            recompute_layout()
+        elif event.type == pygame.KEYDOWN:
+            if event.key == pygame.K_ESCAPE:
+                running = False
+            elif event.key in (pygame.K_SPACE, pygame.K_e, pygame.K_RETURN):
+                state["action_tap"] = True
+        elif event.type == pygame.FINGERDOWN:
+            pos = (int(event.x * W), int(event.y * H))
+            gp = screen_to_game(pos)
+            state["touches"][("finger", event.finger_id)] = gp
+            if gp is not None and buttons["action"].collidepoint(gp):
+                state["action_tap"] = True
+        elif event.type == pygame.FINGERMOTION:
+            pos = (int(event.x * W), int(event.y * H))
+            state["touches"][("finger", event.finger_id)] = screen_to_game(pos)
+        elif event.type == pygame.FINGERUP:
+            state["touches"].pop(("finger", event.finger_id), None)
+        elif event.type == pygame.MOUSEBUTTONDOWN:
+            gp = screen_to_game(event.pos)
+            state["touches"]["mouse"] = gp
+            if gp is not None and buttons["action"].collidepoint(gp):
+                state["action_tap"] = True
+        elif event.type == pygame.MOUSEMOTION:
+            if "mouse" in state["touches"]:
+                state["touches"]["mouse"] = screen_to_game(event.pos)
+        elif event.type == pygame.MOUSEBUTTONUP:
+            state["touches"].pop("mouse", None)
+
+    if state["dialogue_active"] and state["action_tap"]:
+        advance_dialogue()
+
+    zone, loc_name, theme = get_zone_info()
+    state["zone"] = zone
+    state["loc_name"] = loc_name
+    state["theme"] = theme
+
+    keys = pygame.key.get_pressed()
+    key_left = pressed("left") or keys[pygame.K_LEFT] or keys[pygame.K_a]
+    key_right = pressed("right") or keys[pygame.K_RIGHT] or keys[pygame.K_d]
+    key_up = pressed("up") or keys[pygame.K_UP] or keys[pygame.K_w]
+    key_down = pressed("down") or keys[pygame.K_DOWN] or keys[pygame.K_s]
+
+    moving = False
+    state["interact_target"] = None
+
+    if not state["dialogue_active"]:
+        px = state["player_x"]
+        py = state["player_y"]
+
+        if zone == 3 and not state["mist_cleared"] and px >= 2760:
+            state["player_x"] = 2760.0
+            if key_right:
+                show_toast("Туман и завалы не пускают дальше. Зажги 2 камня!")
+            key_right = False
+
+        if zone == 5 and not state["cavern_done"] and px >= 4570:
+            state["player_x"] = 4570.0
+            if key_right:
+                show_toast("Врата закрыты. Активируй все 3 кристалла!")
+            key_right = False
+
+        if not state["game_finished"]:
+            speed = 200.0 * dt
+            if key_left:
+                state["player_x"] -= speed
+                state["facing"] = -1
+                moving = True
+            if key_right:
+                state["player_x"] += speed
+                state["facing"] = 1
+                moving = True
+            if key_up:
+                state["player_y"] -= speed * 0.85
+                moving = True
+            if key_down:
+                state["player_y"] += speed * 0.85
+                moving = True
+
+        state["player_x"] = max(60.0, min(WORLD_WIDTH - 110.0, state["player_x"]))
+        state["player_y"] = max(355.0, min(485.0, state["player_y"]))
+        px = state["player_x"]
+        py = state["player_y"]
+
+        if moving:
+            state["step_timer"] += dt
+            if state["step_timer"] >= 0.31:
+                play_sfx(step_sound)
+                state["step_timer"] = 0.0
+        else:
+            state["step_timer"] = 0.0
+
+        if state["companion"]:
+            state["companion_x"] += (px - 68 - state["companion_x"]) * 0.08
+            state["companion_y"] += (py - 6 - state["companion_y"]) * 0.08
+
+        if not state["companion"] and px >= 620:
+            state["player_x"] = 620.0
+            state["companion"] = True
+            state["companion_x"] = 550.0
+            state["companion_y"] = 435.0
+            start_dialogue([
+                ("Спутник", "Стой! Это ты разбудил древний кристалл?"),
+                ("Мышонок", "Да. Он начал светиться, когда я приблизился."),
+                ("Спутник", "Тогда нам нужно добраться до святилища!"),
+                ("Спутник", "Я знаю дорогу. Пойдём вместе!")
+            ])
+
+        elif state["companion"] and zone == 2 and px >= 1340 and not state["ruins_intro_shown"]:
+            state["player_x"] = 1340.0
+            state["ruins_intro_shown"] = True
+            start_dialogue([
+                ("Спутник", "Вот они. Древние руины!"),
+                ("Мышонок", "Здесь очень тихо..."),
+                ("Рассказчик", "В центре руин пульсирует знакомый голубой свет."),
+                ("Спутник", "Посмотри! Кристалл изменился!")
+            ])
+
+        elif state["companion"] and zone == 2 and px >= 1520 and not state["portal_open"]:
+            state["player_x"] = 1520.0
+            state["portal_open"] = True
+            play_sfx(portal_sound)
+            add_particles(wx(1580), 350, 40, CYAN, 2.2, 75)
+            start_dialogue([
+                ("Мышонок", "Он будто пытается мне что-то показать..."),
+                ("Спутник", "Попробуй прикоснуться к нему."),
+                ("Рассказчик", "Кристалл вспыхнул ярким светом, и за руинами открылся портал."),
+                ("Неизвестный голос", "Наконец-то... кто-то услышал зов леса.")
+            ])
+
+        elif state["portal_open"] and not state["portal_entered"] and px >= 1750:
+            state["portal_entered"] = True
+            state["player_x"] = 1960.0
+            state["companion_x"] = 1890.0
+            state["chapter_banner"] = "Глава 2: Туманная лощина"
+            state["chapter_banner_timer"] = 220
+            start_dialogue([
+                ("Спутник", "Смотри! Мы прошли сквозь проход!"),
+                ("Мышонок", "Как здесь туманно... Дорога перекрыта древними лозами."),
+                ("Неизвестный голос", "Зажги два каменных огня, и путь к святилищу откроется.")
+            ])
+
+        if zone == 3 and not state["mist_cleared"] and not state["dialogue_active"]:
+            d1 = abs(px - 2280)
+            d2 = abs(px - 2640)
+            if not state["lantern_1"] and d1 < 85:
+                state["interact_target"] = (2280, 380, "Зажечь огонь")
+                if state["action_tap"]:
+                    trigger_lantern(1)
+            elif not state["lantern_2"] and d2 < 85:
+                state["interact_target"] = (2640, 380, "Зажечь огонь")
+                if state["action_tap"]:
+                    trigger_lantern(2)
+
+        if zone == 4 and not state["keeper_met"] and px >= 3210:
+            state["player_x"] = 3210.0
+            state["keeper_met"] = True
+            start_dialogue([
+                ("Спутник", "Это место старше всех деревень нашего леса!"),
+                ("Хранитель", "Я ждал вас очень долго, маленькие странники."),
+                ("Мышонок", "Что случилось с лесом?"),
+                ("Хранитель", "Сердце леса угасает. Тьма разбила три хрустальные руны."),
+                ("Хранитель", "Ступайте в Хрустальный каньон и зажгите три руны, чтобы открыть путь."),
+                ("Спутник", "Мы справимся!")
+            ])
+
+        if zone == 5 and not state["cavern_done"] and not state["dialogue_active"]:
+            rune_positions = [3950, 4220, 4480]
+            for idx, rx in enumerate(rune_positions):
+                if not state["runes"][idx] and abs(px - rx) < 85:
+                    state["interact_target"] = (rx, 395, "Активировать руну")
+                    if state["action_tap"]:
+                        trigger_rune(idx)
+                    break
+
+        if zone == 6 and not state["heart_healed"] and px >= 4920 and not state["heart_intro_shown"]:
+            state["player_x"] = 4920.0
+            state["heart_intro_shown"] = True
+            state["heart_ready_dialogue"] = True
+            start_dialogue([
+                ("Спутник", "Это и есть Сердце леса — Великое Древо!"),
+                ("Мышонок", "Но его корни окутаны тёмной пеленой..."),
+                ("Хранитель", "Коснись сердца древа силой трёх рун!")
+            ])
+
+        if zone == 6 and state["heart_healed"] and not state["game_finished"] and not state["dialogue_active"]:
+            state["interact_target"] = (4960, 360, "Сердце сияет")
+
+        if zone == 6 and not state["heart_healed"] and state["heart_ready_dialogue"] and not state["dialogue_active"]:
+            if abs(px - 4960) < 95:
+                state["interact_target"] = (4960, 350, "Исцелить Сердце")
+                if state["action_tap"]:
+                    trigger_heart()
+
+    target_camera = max(0.0, min(WORLD_WIDTH - GW, state["player_x"] - 330.0))
+    state["camera_x"] += (target_camera - state["camera_x"]) * 0.12
+
+    draw_sky_and_parallax(theme)
+    draw_ground(theme)
+    draw_back_trees(theme)
+
+    if zone <= 2:
+        draw_house(90)
+    if zone == 2:
+        draw_ruins(1510)
+    if zone == 3:
+        draw_broken_bridge(2820)
+        draw_lantern_stone(2280, state["lantern_1"], 1)
+        draw_lantern_stone(2640, state["lantern_2"], 2)
+    if zone == 4:
+        draw_sanctuary(3260)
+    if zone == 5:
+        rune_positions = [3950, 4220, 4480]
+        for idx, rx in enumerate(rune_positions):
+            sx = wx(rx)
+            if sx < -160 or sx > GW + 160:
+                continue
+            active = state["runes"][idx]
+            if active:
+                gl = glow_pink if idx == 1 else glow_cyan
+                canvas.blit(gl, (sx - 105, 370 - 105))
+            spr = crystal_pink if idx == 1 else crystal_bright
+            if not active:
+                spr = crystal_dim
+            pygame.draw.rect(canvas, (72, 74, 98), (sx - 24, 432, 48, 42), border_radius=5)
+            pygame.draw.rect(canvas, (105, 110, 140), (sx - 28, 426, 56, 12), border_radius=3)
+            canvas.blit(spr, (sx - spr.get_width() // 2, 315))
+        if state["cavern_done"]:
+            gx = wx(4620)
+            pygame.draw.rect(canvas, (90, 102, 128), (gx - 16, 220, 32, 250))
+            pygame.draw.rect(canvas, (140, 160, 195), (gx + 280, 220, 32, 250))
+            canvas.blit(glow_gate, (gx + 140 - 135, 350 - 135))
+    if zone == 5 or zone == 6:
+        draw_heart_tree(4960)
+
+    if zone == 2 and state["portal_open"]:
+        cx = wx(1580)
+        canvas.blit(glow_crystal, (cx - 95, 355 - 95))
+        pygame.draw.rect(canvas, (82, 94, 96), (cx - 26, 425, 52, 46), border_radius=5)
+        canvas.blit(crystal_bright, (cx - crystal_bright.get_width() // 2, 320))
+        draw_portal(1760)
+    elif zone == 2 and state["companion"]:
+        cx = wx(1580)
+        pygame.draw.rect(canvas, (82, 94, 96), (cx - 26, 425, 52, 46), border_radius=5)
+        canvas.blit(crystal_dim, (cx - crystal_dim.get_width() // 2, 320))
+
+    if zone == 6 and state["heart_healed"]:
+        canvas.blit(glow_heart, (wx(4960) - 210, 320 - 210))
+        pygame.draw.circle(canvas, (255, 245, 200), (wx(4960), 335), 26)
+    elif zone == 6:
+        canvas.blit(glow_dark, (wx(4960) - 150, 330 - 150))
+        canvas.blit(crystal_dim_gold, (wx(4960) - crystal_dim_gold.get_width() // 2, 290))
+
+    if zone >= 3 and state["animation"] % 7 == 0:
+        fx = random.randint(0, GW)
+        fy = random.randint(160, 360)
+        col = (185, 235, 165) if theme != "cave" else (155, 195, 250)
+        add_particles(fx, fy, 1, col, 0.4, 85)
+
+    update_particles()
+
+    if state["companion"]:
+        draw_mouse(
+            wx(state["companion_x"]),
+            state["companion_y"],
+            moving,
+            (182, 152, 122),
+            1,
+            True,
+            state["animation"] - 8,
+            is_companion=True
+        )
+
+    draw_mouse(
+        wx(state["player_x"]),
+        state["player_y"],
+        moving,
+        (156, 126, 116),
+        state["facing"],
+        True,
+        state["animation"],
+        is_companion=False
+    )
+
+    draw_lighting(theme)
+    draw_foreground(theme)
+    canvas.blit(vignette, (0, 0))
+
+    if state["flash_alpha"] > 0:
+        fl = pygame.Surface((GW, GH), pygame.SRCALPHA)
+        fl.fill((255, 248, 210, state["flash_alpha"]))
+        canvas.blit(fl, (0, 0))
+        state["flash_alpha"] = max(0, state["flash_alpha"] - 6)
+
+    if state["game_finished"]:
+        overlay = pygame.Surface((GW, GH), pygame.SRCALPHA)
+        overlay.fill((12, 22, 26, 150))
+        canvas.blit(overlay, (0, 0))
+        draw_panel(pygame.Rect(190, 130, 580, 260), (16, 26, 26, 238), GOLD, 18)
+        draw_text("СЕРДЦЕ ЛЕСА ПРОБУЖДЕНО", GW // 2, 190, GOLD, huge, True)
+        draw_text("Тайна старого леса — завершение главы", GW // 2, 250, WHITE, font, True)
+        draw_text("Свободная прогулка по исцелённому лесу", GW // 2, 292, CYAN, small, True)
+        draw_text("Продолжение следует...", GW // 2, 338, GOLD, font, True)
+
+    draw_hud()
+    draw_controls()
+    draw_dialogue()
+
+    screen.fill((8, 12, 14))
+    if SW != GW or SH != GH:
+        scaled = pygame.transform.scale(canvas, (SW, SH))
+        screen.blit(scaled, (OX, OY))
+    else:
+        screen.blit(canvas, (OX, OY))
+    pygame.display.flip()
+
+pygame.quit()
+sys.exit()
